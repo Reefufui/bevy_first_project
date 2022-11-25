@@ -43,8 +43,6 @@ impl AssetLoader for AnimationLoader {
         load_context: &'a mut LoadContext,
     ) -> BoxedFuture<'a, anyhow::Result<(), Error>> {
         Box::pin(async move {
-            // `Animation` implements `serde::Deserialize`,
-            // so you may use any serde-compatible deserialization library
             let animation: Animation = Animation(serde_yaml::from_slice(bytes)?);
             load_context.set_default_asset(LoadedAsset::new(animation));
             Ok(())
@@ -72,6 +70,9 @@ fn main() {
                 .with_collection::<ImageAssets>()
         )
         .add_state(MyStates::AssetLoading)
+        .add_system_set(
+            SystemSet::on_enter(MyStates::AssetLoading)
+        )
         .add_plugin(TiledCameraPlugin)
         .add_system_set(
             SystemSet::on_enter(MyStates::Next)
@@ -79,15 +80,50 @@ fn main() {
         )
         .add_system_set(
             SystemSet::on_update(MyStates::Next)
-            .with_system(animate)
-            .with_system(player_movement)
+            .with_system(animate_pack)
+            .with_system(animations_preview)
         )
         .run();
 }
 
+#[derive(Component)]
+struct AnimationPack {
+    attack1: Handle<Animation>,
+    attack2: Handle<Animation>,
+    damage:  Handle<Animation>,
+    death:   Handle<Animation>,
+    fall:    Handle<Animation>,
+    idle:    Handle<Animation>,
+    jump:    Handle<Animation>,
+    run:     Handle<Animation>,
+}
+
+impl AnimationPack {
+    fn from_folder(
+        folder: &str,
+        server: Res<AssetServer>,
+    ) -> Self {
+        Self {
+            attack1: server.load(format!("animations/{folder}/attack1.animation.yml")),
+            attack2: server.load(format!("animations/{folder}/attack2.animation.yml")),
+            damage:  server.load(format!("animations/{folder}/damage.animation.yml")),
+            death:   server.load(format!("animations/{folder}/death.animation.yml")),
+            fall:    server.load(format!("animations/{folder}/fall.animation.yml")),
+            idle:    server.load(format!("animations/{folder}/idle.animation.yml")),
+            jump:    server.load(format!("animations/{folder}/jump.animation.yml")),
+            run:     server.load(format!("animations/{folder}/run.animation.yml")),
+        }
+    }
+}
+
+#[derive(Component)]
+struct Action {
+    animation: Handle<Animation>,
+}
+
 fn setup(
     mut commands: Commands,
-    asset_server: Res<AssetServer>,
+    server: Res<AssetServer>,
     assets: Res<ImageAssets>,
 ) {
     let camera_bundle = TiledCameraBundle::new()
@@ -95,7 +131,7 @@ fn setup(
       .with_world_space(WorldSpace::Pixels);
     commands.spawn(camera_bundle);
 
-    let animation_handle: Handle<Animation> = asset_server.load("run.animation.yml");
+    let animation_pack = AnimationPack::from_folder("player", server);
 
     commands.spawn(
         SpriteSheetBundle {
@@ -108,24 +144,25 @@ fn setup(
             ..default()
         }
     )
-        .insert(animation_handle)
+        .insert(Action{ animation: animation_pack.idle.clone() })
+        .insert(animation_pack)
         .insert(Player)
         .insert(AnimationState::default());
 }
 
-fn animate(
+fn animate_pack(
     time: Res<Time>,
     animations: Res<Assets<Animation>>,
     mut query: Query<
     (
         &mut AnimationState,
         &mut TextureAtlasSprite,
-        &Handle<Animation>,
+        &Action,
     )
     >,
 ) {
-    for (mut player, mut texture, handle) in query.iter_mut() {
-        let animation = match animations.get(handle) {
+    for (mut player, mut texture, action) in query.iter_mut() {
+        let animation = match animations.get(&action.animation) {
             Some(animation) => animation,
             None => continue,
         };
@@ -134,16 +171,34 @@ fn animate(
     }
 }
 
-fn player_movement(
-    mut transforms: Query<&mut Transform, With<Player>>,
+fn animations_preview(
+    mut actions: Query<(&mut Action, &AnimationPack), With<Player>>,
     keys: Res<Input<KeyCode>>,
 ) {
-    for mut transform in transforms.iter_mut() {
-        if keys.just_pressed(KeyCode::N) {
-            info!("next animation");
+    for (mut action, pack) in actions.iter_mut() {
+        if keys.just_pressed(KeyCode::R) {
+            action.animation = pack.run.clone();
         }
-        if keys.just_pressed(KeyCode::P) {
-            info!("prev animation");
+        if keys.just_pressed(KeyCode::I) {
+            action.animation = pack.idle.clone();
+        }
+        if keys.just_pressed(KeyCode::A) {
+            action.animation = pack.attack1.clone();
+        }
+        if keys.just_pressed(KeyCode::Z) {
+            action.animation = pack.attack2.clone();
+        }
+        if keys.just_pressed(KeyCode::D) {
+            action.animation = pack.damage.clone();
+        }
+        if keys.just_pressed(KeyCode::X) {
+            action.animation = pack.death.clone();
+        }
+        if keys.just_pressed(KeyCode::F) {
+            action.animation = pack.fall.clone();
+        }
+        if keys.just_pressed(KeyCode::Space) {
+            action.animation = pack.jump.clone();
         }
     }
 }

@@ -1,9 +1,9 @@
 ({
     "image.player": TextureAtlas (
         path: "images/player.png",
-        tile_size_x: 50.,
-        tile_size_y: 37.,
-        columns: 7,
-        rows: 11
+        tile_size_x: 200.,
+        tile_size_y: 200.,
+        columns: 8,
+        rows: 6
     ),
 })
