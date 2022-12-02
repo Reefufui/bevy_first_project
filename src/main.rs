@@ -12,6 +12,7 @@ use bevy_tiled_camera::*;
 use bevy_rapier2d::prelude::*;
 use benimator::FrameRate;
 use serde::{Serialize, Deserialize};
+use bevy_ecs_ldtk::prelude::*;
 
 #[derive(TypeUuid, Deref, Serialize, Deserialize)]
 #[uuid = "ae6a74db-f6fa-43c4-ac16-01d13b50e4c6"]
@@ -81,6 +82,8 @@ fn main() {
         .add_plugin(TiledCameraPlugin)
         .add_plugin(RapierPhysicsPlugin::<NoUserData>::default())
         .add_plugin(RapierDebugRenderPlugin::default())
+        .add_plugin(LdtkPlugin)
+        .insert_resource(LevelSelection::Index(0))
         .add_startup_system(setup_physics)
         .add_system_set(
             SystemSet::on_enter(MyStates::Next)
@@ -149,6 +152,12 @@ fn setup(
       .with_pixels_per_tile([16,16])
       .with_world_space(WorldSpace::Pixels);
     commands.spawn(camera_bundle);
+
+    commands.spawn(LdtkWorldBundle {
+        ldtk_handle: server.load("test_level/test.ldtk"),
+        transform: Transform::from_scale(Vec3::splat(3.0)),
+        ..Default::default()
+    });
 
     let animation_pack = AnimationPack::from_folder("player", server);
 
@@ -258,15 +267,16 @@ fn falling(
     time: Res<Time>,
     mut commands: Commands,
 ) {
-    const G : f32 = 9.811 * 80.0;
+    const G : f32 = 9.811 * 180.0;
     for (e, mut player, mut in_air, mut action, pack, mut controller, output) in query.iter_mut() {
         let dt = time.delta_seconds();
         let vi = player.y_velocity;
+        info!("player Y velocity: {}", player.y_velocity);
         player.delta_movement += Vec2::new(0.0, vi * dt) - Vec2::new(0.0, - G * dt * dt) / 2.0;
         action.animation = if vi > 0.0 { pack.jump.clone() } else { pack.fall.clone() };
         player.y_velocity -= G * dt;
 
-        if output.grounded {
+        if output.grounded && player.y_velocity <= 0.0 {
             info!("LANDED!");
             action.animation = pack.idle.clone();
             player.y_velocity = 0.0;
@@ -286,6 +296,7 @@ fn player_movement(
         &AnimationPack,
     ),
     >,
+    in_air: Query<(), With<InAir>>,
     mut commands: Commands,
     time: Res<Time>,
     keys: Res<Input<KeyCode>>,
@@ -302,7 +313,7 @@ fn player_movement(
             player.delta_movement -= Vec2::new(RUNNING_SPEED * time.delta_seconds(), 0.0);
             action.animation = pack.run.clone();
         }
-        if keys.just_pressed(KeyCode::Space) {
+        if keys.just_pressed(KeyCode::Space) && !in_air.contains(e) {
             player.y_velocity = 300.0;
             commands.entity(e)
                 .insert(InAir::default());
