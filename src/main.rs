@@ -3,6 +3,7 @@ use bevy::{
     reflect::TypeUuid,
     asset::{AssetLoader, BoxedFuture, Error, LoadContext, LoadedAsset},
 };
+use bevy_inspector_egui::WorldInspectorPlugin;
 use bevy_asset_loader::{
     prelude::*,
     standard_dynamic_asset::StandardDynamicAssetCollection,
@@ -63,6 +64,7 @@ fn main() {
         .add_plugins(DefaultPlugins
             .set(ImagePlugin::default_nearest())
         )
+        .add_plugin(WorldInspectorPlugin::new())
         .add_asset::<Animation>()
         .init_asset_loader::<AnimationLoader>()
         .add_loading_state(
@@ -80,7 +82,7 @@ fn main() {
         .add_plugin(TiledCameraPlugin)
         .add_plugin(RapierPhysicsPlugin::<NoUserData>::default())
         .add_plugin(StateMachinePlugin)
-        .add_plugin(TriggerPlugin::<RunningTrigger>::default())
+        .add_plugin(TriggerPlugin::<LandingTrigger>::default())
         .add_plugin(RapierDebugRenderPlugin::default())
         .add_startup_system(setup_physics)
         .add_system_set(
@@ -92,15 +94,12 @@ fn main() {
             .with_system(animate_pack)
             .with_system(idle)
             .with_system(player_movement)
-            .with_system(falling)
+            .with_system(gravity)
+            .with_system(landing.after(gravity))
             .with_system(
                 player_controller
-                .after(falling)
+                .after(gravity)
                 .after(player_movement)
-            )
-            .with_system(
-                falling_detection
-                .after(player_controller)
             )
         )
         .run();
@@ -161,15 +160,19 @@ fn setup(
         }
     )
         .insert(
-            StateMachine::new(Idle)
-            .trans::<Idle>(
-                RunningTrigger,
-                Running,
+            StateMachine::new(NotGrounded)
+            .trans::<Grounded>(
+                JumpTrigger,
+                NotGrounded,
             )
-            .trans::<Running>(
-                NotTrigger(RunningTrigger),
-                Idle,
-            ),
+            .trans::<NotGrounded>(
+                LandingTrigger,
+                Landed,
+            )
+            .trans::<Landed>(
+                AlwaysTrigger,
+                Grounded,
+            )
         )
         .insert(Action{ animation: animation_pack.idle.clone() })
         .insert(animation_pack)
@@ -179,8 +182,6 @@ fn setup(
         .insert(KinematicCharacterController::default())
         .insert(Collider::cuboid(12.0, 22.0))
         .insert(LockedAxes::ROTATION_LOCKED);
-
-
 }
 
 fn setup_physics(
@@ -234,80 +235,105 @@ fn idle(
     }
 }
 
-#[derive(Component, Default)]
+#[derive(Clone, Component, Reflect)]
 #[component(storage = "SparseSet")]
 struct NotGrounded;
 
 #[derive(Clone, Component, Reflect)]
 #[component(storage = "SparseSet")]
-struct Idle;
+struct Landed;
 
 #[derive(Clone, Component, Reflect)]
 #[component(storage = "SparseSet")]
-struct Running;
+struct Grounded;
 
 #[derive(Clone, Copy, FromReflect, Reflect)]
-struct RunningTrigger;
+struct LandingTrigger;
 
-impl Trigger for RunningTrigger {
-    type Param<'w, 's> = (Query<'w, 's, &'static Player>, Res<'w, Time>);
+impl Trigger for LandingTrigger {
+    type Param<'w, 's> = (Query<'w, 's, &'static KinematicCharacterControllerOutput, With<Player>>, Res<'w, Time>);
 
-    fn trigger(&self, player_id: Entity, (players, _): &Self::Param<'_, '_>) -> bool {
-        if let Ok(player) = players.get(player_id) {
-            player.delta_movement.x != 0.0
+    fn trigger(&self, player_id: Entity, (outputs, _): &Self::Param<'_, '_>) -> bool {
+        if let Ok(output) = outputs.get(player_id) {
+            if output.grounded {
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+#[derive(Clone, Copy, FromReflect, Reflect)]
+struct JumpTrigger;
+
+impl Trigger for JumpTrigger {
+    type Param<'w, 's> = (Query<'w, 's, (&'static KinematicCharacterControllerOutput, &'static Player)>, Res<'w, Time>);
+
+    fn trigger(&self, player_id: Entity, (outputs, _): &Self::Param<'_, '_>) -> bool {
+        if let Ok((output, player)) = outputs.get(player_id) {
+            !output.grounded || player.y_velocity > 0.0
         } else {
             false
         }
     }
 }
 
-fn falling_detection(
-    mut query: Query<
-    (
-        Entity,
-        &KinematicCharacterControllerOutput,
-    ),
-    Without<NotGrounded>
-    >,
-    mut commands: Commands,
-) {
-    for (e, output) in query.iter_mut() {
-        if !output.grounded {
-            info!("TAKE OFF!");
-            commands.entity(e)
-                .insert(NotGrounded::default());
-        }
-    }
-}
-
-fn falling(
-    mut query: Query<
+fn gravity(
+    mut falling: Query<
     (
         Entity,
         &mut Player,
         &mut Action, &AnimationPack,
-        &KinematicCharacterControllerOutput,
     ),
-    With<NotGrounded>,
+    (
+        With<NotGrounded>,
+        Without<Landed>,
+    )
+    >,
+    mut landing: Query<
+    (
+        Entity,
+        &mut Player,
+        &mut Action, &AnimationPack,
+    ),
+    (
+        With<Landed>,
+        Without<NotGrounded>,
+    )
     >,
     time: Res<Time>,
     mut commands: Commands,
 ) {
-    const G : f32 = 9.811 * 180.0;
-    for (e, mut player, mut action, pack, output) in query.iter_mut() {
+    for (e, mut player, mut action, pack) in falling.iter_mut() {
+        const G : f32 = 9.811 * 180.0;
         let dt = time.delta_seconds();
         let vi = player.y_velocity;
         info!("player Y velocity: {}", player.y_velocity);
         player.delta_movement += Vec2::new(0.0, vi * dt) - Vec2::new(0.0, - G * dt * dt) / 2.0;
         action.animation = if vi > 0.0 { pack.jump.clone() } else { pack.fall.clone() };
         player.y_velocity -= G * dt;
+    }
+    for (e, mut player, mut action, pack) in landing.iter_mut() {
+        info!("LANDING");
+        action.animation = pack.idle.clone();
+        player.y_velocity = 0.0;
+    }
+}
 
-        if output.grounded && player.y_velocity <= 0.0 {
+fn landing(
+    landed: RemovedComponents<NotGrounded>,
+    mut players: Query<
+    (
+        &mut Player,
+        &mut Action, &AnimationPack,
+    ),
+    With<NotGrounded>,
+    >,
+) {
+    for player_id in landed.iter() {
+        if let Ok(player) = players.get(player_id) {
             info!("LANDED!");
-            action.animation = pack.idle.clone();
-            player.y_velocity = 0.0;
-            commands.entity(e)
-                .remove::<NotGrounded>();
         }
     }
 }
@@ -341,8 +367,6 @@ fn player_movement(
         }
         if keys.just_pressed(KeyCode::Space) && !in_air.contains(e) {
             player.y_velocity = 300.0;
-            commands.entity(e)
-                .insert(NotGrounded::default());
         }
         if keys.just_released(KeyCode::D) {
             action.animation = pack.idle.clone();
