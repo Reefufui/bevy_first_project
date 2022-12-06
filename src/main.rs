@@ -2,17 +2,15 @@ use bevy::{
     prelude::*,
     reflect::TypeUuid,
     asset::{AssetLoader, BoxedFuture, Error, LoadContext, LoadedAsset},
-    time::Stopwatch,
 };
 use bevy_asset_loader::{
     prelude::*,
     standard_dynamic_asset::StandardDynamicAssetCollection,
 };
 use bevy_tiled_camera::*;
+use seldom_state::prelude::*;
 use bevy_rapier2d::prelude::*;
-use benimator::FrameRate;
 use serde::{Serialize, Deserialize};
-use bevy_ecs_ldtk::prelude::*;
 
 #[derive(TypeUuid, Deref, Serialize, Deserialize)]
 #[uuid = "ae6a74db-f6fa-43c4-ac16-01d13b50e4c6"]
@@ -81,9 +79,9 @@ fn main() {
         )
         .add_plugin(TiledCameraPlugin)
         .add_plugin(RapierPhysicsPlugin::<NoUserData>::default())
+        .add_plugin(StateMachinePlugin)
+        .add_plugin(TriggerPlugin::<RunningTrigger>::default())
         .add_plugin(RapierDebugRenderPlugin::default())
-        .add_plugin(LdtkPlugin)
-        .insert_resource(LevelSelection::Index(0))
         .add_startup_system(setup_physics)
         .add_system_set(
             SystemSet::on_enter(MyStates::Next)
@@ -149,25 +147,30 @@ fn setup(
     assets: Res<ImageAssets>,
 ) {
     let camera_bundle = TiledCameraBundle::new()
-      .with_pixels_per_tile([16,16])
+      .with_pixels_per_tile([8,8])
       .with_world_space(WorldSpace::Pixels);
     commands.spawn(camera_bundle);
 
-    commands.spawn(LdtkWorldBundle {
-        ldtk_handle: server.load("test_level/test.ldtk"),
-        transform: Transform::from_scale(Vec3::splat(3.0)),
-        ..Default::default()
-    });
-
     let animation_pack = AnimationPack::from_folder("player", server);
 
-    commands.spawn(
+    let player = commands.spawn(
         SpriteSheetBundle {
             sprite: TextureAtlasSprite::new(0),
             texture_atlas: assets.male_adventurer.clone(),
             ..default()
         }
     )
+        .insert(
+            StateMachine::new(Idle)
+            .trans::<Idle>(
+                RunningTrigger,
+                Running,
+            )
+            .trans::<Running>(
+                NotTrigger(RunningTrigger),
+                Idle,
+            ),
+        )
         .insert(Action{ animation: animation_pack.idle.clone() })
         .insert(animation_pack)
         .insert(Player::default())
@@ -176,6 +179,8 @@ fn setup(
         .insert(KinematicCharacterController::default())
         .insert(Collider::cuboid(12.0, 22.0))
         .insert(LockedAxes::ROTATION_LOCKED);
+
+
 }
 
 fn setup_physics(
@@ -185,7 +190,7 @@ fn setup_physics(
         .spawn(
             Collider::cuboid(500.0, 10.0),
         )
-        .insert_bundle(
+        .insert(
             TransformBundle::from(Transform::from_xyz(0.0, -100.0, 0.0))
         );
 }
@@ -230,25 +235,47 @@ fn idle(
 }
 
 #[derive(Component, Default)]
-struct InAir {
+#[component(storage = "SparseSet")]
+struct NotGrounded;
+
+#[derive(Clone, Component, Reflect)]
+#[component(storage = "SparseSet")]
+struct Idle;
+
+#[derive(Clone, Component, Reflect)]
+#[component(storage = "SparseSet")]
+struct Running;
+
+#[derive(Clone, Copy, FromReflect, Reflect)]
+struct RunningTrigger;
+
+impl Trigger for RunningTrigger {
+    type Param<'w, 's> = (Query<'w, 's, &'static Player>, Res<'w, Time>);
+
+    fn trigger(&self, player_id: Entity, (players, _): &Self::Param<'_, '_>) -> bool {
+        if let Ok(player) = players.get(player_id) {
+            player.delta_movement.x != 0.0
+        } else {
+            false
+        }
+    }
 }
 
 fn falling_detection(
     mut query: Query<
     (
         Entity,
-        &mut Action, &AnimationPack,
         &KinematicCharacterControllerOutput,
     ),
-    Without<InAir>
+    Without<NotGrounded>
     >,
     mut commands: Commands,
 ) {
-    for (e, mut action, pack, output) in query.iter_mut() {
+    for (e, output) in query.iter_mut() {
         if !output.grounded {
             info!("TAKE OFF!");
             commands.entity(e)
-                .insert(InAir::default());
+                .insert(NotGrounded::default());
         }
     }
 }
@@ -258,17 +285,16 @@ fn falling(
     (
         Entity,
         &mut Player,
-        &mut InAir,
         &mut Action, &AnimationPack,
-        &mut KinematicCharacterController,
         &KinematicCharacterControllerOutput,
     ),
+    With<NotGrounded>,
     >,
     time: Res<Time>,
     mut commands: Commands,
 ) {
     const G : f32 = 9.811 * 180.0;
-    for (e, mut player, mut in_air, mut action, pack, mut controller, output) in query.iter_mut() {
+    for (e, mut player, mut action, pack, output) in query.iter_mut() {
         let dt = time.delta_seconds();
         let vi = player.y_velocity;
         info!("player Y velocity: {}", player.y_velocity);
@@ -281,7 +307,7 @@ fn falling(
             action.animation = pack.idle.clone();
             player.y_velocity = 0.0;
             commands.entity(e)
-                .remove::<InAir>();
+                .remove::<NotGrounded>();
         }
     }
 }
@@ -296,7 +322,7 @@ fn player_movement(
         &AnimationPack,
     ),
     >,
-    in_air: Query<(), With<InAir>>,
+    in_air: Query<(), With<NotGrounded>>,
     mut commands: Commands,
     time: Res<Time>,
     keys: Res<Input<KeyCode>>,
@@ -316,7 +342,7 @@ fn player_movement(
         if keys.just_pressed(KeyCode::Space) && !in_air.contains(e) {
             player.y_velocity = 300.0;
             commands.entity(e)
-                .insert(InAir::default());
+                .insert(NotGrounded::default());
         }
         if keys.just_released(KeyCode::D) {
             action.animation = pack.idle.clone();
