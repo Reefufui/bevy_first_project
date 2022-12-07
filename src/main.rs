@@ -26,10 +26,10 @@ enum MyStates {
     Next,
 }
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Reflect)]
+#[reflect(Component)]
 struct Player {
-    delta_movement: Vec2,
-    y_velocity: f32,
+    velocity: Vec2,
 }
 
 #[derive(AssetCollection, Resource)]
@@ -65,6 +65,8 @@ fn main() {
             .set(ImagePlugin::default_nearest())
         )
         .add_plugin(WorldInspectorPlugin::new())
+        .add_system(bevy::window::close_on_esc)
+        .register_type::<Player>()
         .add_asset::<Animation>()
         .init_asset_loader::<AnimationLoader>()
         .add_loading_state(
@@ -94,13 +96,8 @@ fn main() {
             .with_system(animate_pack)
             .with_system(idle)
             .with_system(player_movement)
-            .with_system(gravity)
-            .with_system(landing.after(gravity))
-            .with_system(
-                player_controller
-                .after(gravity)
-                .after(player_movement)
-            )
+            .with_system(landing)
+            .with_system(player_controller.after(player_movement))
         )
         .run();
 }
@@ -152,7 +149,7 @@ fn setup(
 
     let animation_pack = AnimationPack::from_folder("player", server);
 
-    let player = commands.spawn(
+    commands.spawn(
         SpriteSheetBundle {
             sprite: TextureAtlasSprite::new(0),
             texture_atlas: assets.male_adventurer.clone(),
@@ -161,17 +158,17 @@ fn setup(
     )
         .insert(
             StateMachine::new(NotGrounded)
-            .trans::<Grounded>(
-                JumpTrigger,
-                NotGrounded,
-            )
             .trans::<NotGrounded>(
                 LandingTrigger,
-                Landed,
+                JustLanded,
             )
-            .trans::<Landed>(
+            .trans::<JustLanded>(
                 AlwaysTrigger,
                 Grounded,
+            )
+            .trans::<Grounded>(
+                NotTrigger(LandingTrigger),
+                NotGrounded,
             )
         )
         .insert(Action{ animation: animation_pack.idle.clone() })
@@ -189,10 +186,24 @@ fn setup_physics(
 ) {
     commands
         .spawn(
-            Collider::cuboid(500.0, 10.0),
+            Collider::cuboid(50.0, 10.0),
+        )
+        .insert(
+            TransformBundle::from(Transform::from_xyz(170.0, -100.0, 0.0))
+        );
+    commands
+        .spawn(
+            Collider::cuboid(50.0, 10.0),
         )
         .insert(
             TransformBundle::from(Transform::from_xyz(0.0, -100.0, 0.0))
+        );
+    commands
+        .spawn(
+            Collider::cuboid(50.0, 10.0),
+        )
+        .insert(
+            TransformBundle::from(Transform::from_xyz(-170.0, -100.0, 0.0))
         );
 }
 
@@ -207,13 +218,13 @@ fn animate_pack(
     )
     >,
 ) {
-    for (mut player, mut texture, action) in query.iter_mut() {
+    for (mut state, mut texture, action) in query.iter_mut() {
         let animation = match animations.get(&action.animation) {
             Some(animation) => animation,
             None => continue,
         };
-        player.update(animation, time.delta());
-        texture.index = player.frame_index();
+        state.update(animation, time.delta());
+        texture.index = state.frame_index();
     }
 }
 
@@ -241,7 +252,7 @@ struct NotGrounded;
 
 #[derive(Clone, Component, Reflect)]
 #[component(storage = "SparseSet")]
-struct Landed;
+struct JustLanded;
 
 #[derive(Clone, Component, Reflect)]
 #[component(storage = "SparseSet")]
@@ -251,143 +262,94 @@ struct Grounded;
 struct LandingTrigger;
 
 impl Trigger for LandingTrigger {
-    type Param<'w, 's> = (Query<'w, 's, &'static KinematicCharacterControllerOutput, With<Player>>, Res<'w, Time>);
-
-    fn trigger(&self, player_id: Entity, (outputs, _): &Self::Param<'_, '_>) -> bool {
-        if let Ok(output) = outputs.get(player_id) {
-            if output.grounded {
-                return true;
-            }
-        }
-
-        false
-    }
-}
-
-#[derive(Clone, Copy, FromReflect, Reflect)]
-struct JumpTrigger;
-
-impl Trigger for JumpTrigger {
     type Param<'w, 's> = (Query<'w, 's, (&'static KinematicCharacterControllerOutput, &'static Player)>, Res<'w, Time>);
 
     fn trigger(&self, player_id: Entity, (outputs, _): &Self::Param<'_, '_>) -> bool {
         if let Ok((output, player)) = outputs.get(player_id) {
-            !output.grounded || player.y_velocity > 0.0
+            output.grounded && player.velocity.y <= 0.0
         } else {
             false
         }
     }
 }
 
-fn gravity(
-    mut falling: Query<
-    (
-        Entity,
-        &mut Player,
-        &mut Action, &AnimationPack,
-    ),
-    (
-        With<NotGrounded>,
-        Without<Landed>,
-    )
-    >,
-    mut landing: Query<
-    (
-        Entity,
-        &mut Player,
-        &mut Action, &AnimationPack,
-    ),
-    (
-        With<Landed>,
-        Without<NotGrounded>,
-    )
-    >,
-    time: Res<Time>,
-    mut commands: Commands,
-) {
-    for (e, mut player, mut action, pack) in falling.iter_mut() {
-        const G : f32 = 9.811 * 180.0;
-        let dt = time.delta_seconds();
-        let vi = player.y_velocity;
-        info!("player Y velocity: {}", player.y_velocity);
-        player.delta_movement += Vec2::new(0.0, vi * dt) - Vec2::new(0.0, - G * dt * dt) / 2.0;
-        action.animation = if vi > 0.0 { pack.jump.clone() } else { pack.fall.clone() };
-        player.y_velocity -= G * dt;
-    }
-    for (e, mut player, mut action, pack) in landing.iter_mut() {
-        info!("LANDING");
-        action.animation = pack.idle.clone();
-        player.y_velocity = 0.0;
-    }
-}
-
 fn landing(
-    landed: RemovedComponents<NotGrounded>,
-    mut players: Query<
+    mut landed: Query<
     (
         &mut Player,
         &mut Action, &AnimationPack,
     ),
-    With<NotGrounded>,
+    With<JustLanded>,
     >,
 ) {
-    for player_id in landed.iter() {
-        if let Ok(player) = players.get(player_id) {
-            info!("LANDED!");
-        }
+    for (mut player, mut action, pack) in landed.iter_mut() {
+        action.animation = pack.idle.clone();
+        player.velocity.y = 0.0;
     }
 }
 
 fn player_movement(
-    mut controllers: Query<
+    mut players: Query<
     (
         Entity,
         &mut Player,
         &mut TextureAtlasSprite,
-        &mut Action,
-        &AnimationPack,
+        &mut Action, &AnimationPack,
     ),
     >,
     in_air: Query<(), With<NotGrounded>>,
-    mut commands: Commands,
     time: Res<Time>,
     keys: Res<Input<KeyCode>>,
 ) {
-    const RUNNING_SPEED : f32 = 400.0;
-    for (e, mut player, mut sprite, mut action, pack) in controllers.iter_mut() {
-        if keys.pressed(KeyCode::D) {
-            sprite.flip_x = false;
-            player.delta_movement += Vec2::new(RUNNING_SPEED * time.delta_seconds(), 0.0);
-            action.animation = pack.run.clone();
+    const PLAYER_SPEED : f32 = 400.0;
+    const GRAVITY : f32 = 1800.0;
+
+    let move_left  = keys.pressed(KeyCode::A);
+    let move_right = keys.pressed(KeyCode::D);
+    let jump       = keys.pressed(KeyCode::Space);
+
+    let delta_seconds = time.delta_seconds();
+
+    for (e, mut player, mut sprite, mut action, pack) in players.iter_mut() {
+        player.velocity.x = ((move_right as i32 - move_left as i32) as f32) * PLAYER_SPEED;
+        if in_air.contains(e) {
+            player.velocity.y -= GRAVITY * delta_seconds;
+        } else if jump {
+            player.velocity.y = 300.0;
         }
-        if keys.pressed(KeyCode::A) {
-            sprite.flip_x = true;
-            player.delta_movement -= Vec2::new(RUNNING_SPEED * time.delta_seconds(), 0.0);
-            action.animation = pack.run.clone();
-        }
-        if keys.just_pressed(KeyCode::Space) && !in_air.contains(e) {
-            player.y_velocity = 300.0;
-        }
-        if keys.just_released(KeyCode::D) {
-            action.animation = pack.idle.clone();
-        }
-        if keys.just_released(KeyCode::A) {
-            action.animation = pack.idle.clone();
+
+        sprite.flip_x = if move_left == move_right {
+            sprite.flip_x
+        } else {
+            if move_left {
+                true
+            } else {
+                false
+            }
+        };
+
+        if !in_air.contains(e) {
+            action.animation = if move_left ^ move_right {
+                pack.run.clone()
+            } else {
+                pack.idle.clone()
+            };
+        } else {
         }
     }
 }
 
 fn player_controller(
-    mut controllers: Query<
+    mut controlled: Query<
     (
-        &mut Player,
+        &Player,
         &mut KinematicCharacterController,
     ),
     >,
+    time: Res<Time>,
 ) {
-    for (mut player, mut controller) in controllers.iter_mut() {
-        controller.translation = Some(player.delta_movement);
-        player.delta_movement = Vec2::ZERO;
+    for (player, mut controller) in controlled.iter_mut() {
+        controller.translation = Some(player.velocity * time.delta_seconds());
     }
 }
 
